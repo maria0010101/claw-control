@@ -1,0 +1,12 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Claw Control
+Name[zh_TW]=Claw 控制中心
+Comment=MSI Claw controller lighting and battery charge limit
+Comment[zh_TW]=MSI Claw 手把燈光與充電上限設定
+Exec=/usr/local/bin/claw-control
+Icon=input-gaming
+Categories=Settings;HardwareSettings;
+Keywords=MSI;Claw;RGB;LED;battery;charge;燈光;電池;充電;
+StartupNotify=true

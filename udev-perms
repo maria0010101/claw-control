@@ -1,0 +1,8 @@
+#!/bin/sh
+# 讓 wheel 群組可寫入指定的 sysfs 屬性。由 udev 規則呼叫：udev-perms <裝置路徑> <屬性...>
+dir=$1; shift
+for attr in "$@"; do
+    [ -e "$dir/$attr" ] || continue
+    chgrp wheel "$dir/$attr" && chmod g+w "$dir/$attr"
+done
+exit 0

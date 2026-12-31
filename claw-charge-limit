@@ -1,0 +1,144 @@
+#!/bin/bash
+# claw-charge-limit — MSI Claw 充電上限控制
+#
+# 核心的 msi_ec 不支援此 EC 韌體（1T42EMS1.x），所以 /sys/class/power_supply/BAT1/
+# 沒有 charge_control_end_threshold，KDE 電源管理的「充電上限」也因此無法使用。
+# 本工具透過 ec_sys 直接寫入 EC 暫存器 0xD7，值的格式為 0x80 | 百分比，
+# 與上游 msi-wmi-platform 的 charge_threshold 修補（Antheas Kapenekakis, 2025）相同。
+#
+# 用法：claw-charge-limit status | set <50-100> | apply | off
+set -euo pipefail
+
+CONF=/etc/claw-charge-limit.conf
+ADDR=$((0xD7))
+MIN=50
+MAX=100
+EC_IO=/sys/kernel/debug/ec/ec0/io
+SYSFS_THRESH=/sys/class/power_supply/BAT1/charge_control_end_threshold
+ORIG=/var/lib/claw-charge-limit/original
+LOADED_BY_US=0
+
+die() { echo "錯誤：$*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "需要 root 權限，請用 sudo 執行"; }
+
+read_conf() {
+    LIMIT=80
+    [[ -r $CONF ]] && source "$CONF"
+    [[ $LIMIT =~ ^[0-9]+$ ]] || die "$CONF 中的 LIMIT 不是數字：$LIMIT"
+}
+
+check_model() {
+    local vendor product
+    vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+    product=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+    [[ $vendor == Micro-Star* && $product == Claw* ]] || \
+        die "這台機器不是 MSI Claw（$vendor / $product），為安全起見不執行"
+}
+
+ec_open() {
+    mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+    if lsmod | grep -q '^ec_sys '; then
+        local ws
+        ws=$(cat /sys/module/ec_sys/parameters/write_support 2>/dev/null || echo N)
+        if [[ $ws != Y ]]; then
+            modprobe -r ec_sys
+            modprobe ec_sys write_support=1
+            LOADED_BY_US=1
+        fi
+    else
+        modprobe ec_sys write_support=1
+        LOADED_BY_US=1
+    fi
+    [[ -e $EC_IO ]] || die "找不到 $EC_IO"
+}
+
+ec_close() {
+    if [[ $LOADED_BY_US -eq 1 ]]; then modprobe -r ec_sys 2>/dev/null || true; fi
+}
+
+ec_read() {
+    dd if="$EC_IO" bs=1 skip=$ADDR count=1 status=none | od -An -tu1 | tr -d ' '
+}
+
+ec_write() {
+    printf "\\x$(printf %02x "$1")" | dd of="$EC_IO" bs=1 seek=$ADDR count=1 conv=notrunc status=none
+}
+
+# 確認暫存器目前的內容符合 0x80|pct 格式，避免寫到意義不明的位址。
+# 0x80（百分比為 0）是從未設定過上限時的出廠值，代表不限制充電，也視為合法。
+sanity_check() {
+    local raw=$1
+    (( (raw & 0x80) && ((raw & 0x7f) == 0 || ((raw & 0x7f) >= 10 && (raw & 0x7f) <= 100)) )) || \
+        die "EC 0xD7 目前的值為 0x$(printf %02x "$raw")，不符合預期格式（0x80|百分比）。為安全起見停止寫入。"
+}
+
+do_set() {
+    local pct=$1
+    [[ $pct =~ ^[0-9]+$ ]] && (( pct >= MIN && pct <= MAX )) || die "上限必須是 $MIN–$MAX 之間的整數"
+
+    # 未來核心若原生支援，就直接用標準介面
+    if [[ -w $SYSFS_THRESH ]]; then
+        echo "$pct" > "$SYSFS_THRESH"
+        echo "已透過核心介面設定充電上限為 ${pct}%"
+        return
+    fi
+
+    check_model
+    ec_open
+    trap ec_close EXIT
+    local raw new
+    raw=$(ec_read)
+    sanity_check "$raw"
+    # 第一次寫入前保存出廠值，供 off 還原
+    [[ -f $ORIG ]] || { mkdir -p "${ORIG%/*}"; echo "$raw" > "$ORIG"; }
+    ec_write $(( 0x80 | pct ))
+    new=$(ec_read)
+    (( (new & 0x7f) == pct )) || die "寫入後讀回 0x$(printf %02x "$new")，與預期不符"
+    local old=$(( raw & 0x7f )); (( old == 0 )) && old="未設定"
+    echo "充電上限：${old}% → ${pct}%"
+}
+
+do_status() {
+    local cap status
+    cap=$(cat /sys/class/power_supply/BAT1/capacity 2>/dev/null || echo ?)
+    status=$(cat /sys/class/power_supply/BAT1/status 2>/dev/null || echo ?)
+    read_conf
+    echo "電量：${cap}%（${status}）"
+    echo "設定檔上限：${LIMIT}%"
+    if [[ -r $SYSFS_THRESH ]]; then
+        echo "核心回報上限：$(cat "$SYSFS_THRESH")%"
+    elif [[ $EUID -eq 0 ]]; then
+        check_model; ec_open; trap ec_close EXIT
+        local raw; raw=$(ec_read)
+        if (( (raw & 0x7f) == 0 )); then
+            echo "EC 0xD7：0x$(printf %02x "$raw")（未設定，不限制充電）"
+        else
+            echo "EC 0xD7：0x$(printf %02x "$raw")（上限 $(( raw & 0x7f ))%）"
+        fi
+    else
+        echo "（用 sudo 執行可讀取 EC 中實際的上限值）"
+    fi
+}
+
+case ${1:-status} in
+    status) do_status ;;
+    set)
+        need_root
+        [[ $# -ge 2 ]] || die "用法：claw-charge-limit set <$MIN-$MAX>"
+        do_set "$2"
+        echo "LIMIT=$2" > "$CONF"
+        ;;
+    apply) need_root; read_conf; do_set "$LIMIT" ;;
+    off)
+        need_root
+        if [[ -f $ORIG && ! -w $SYSFS_THRESH ]]; then
+            check_model; ec_open; trap ec_close EXIT
+            ec_write "$(cat "$ORIG")"
+            echo "已還原 EC 0xD7 出廠值 0x$(printf %02x "$(cat "$ORIG")")（不限制充電）"
+        else
+            do_set 100
+        fi
+        echo "LIMIT=100" > "$CONF"
+        ;;
+    *) echo "用法：claw-charge-limit status | set <$MIN-$MAX> | apply | off"; exit 2 ;;
+esac

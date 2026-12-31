@@ -1,0 +1,8 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Claw Control (apply lighting)
+Name[zh_TW]=Claw 控制中心（套用燈光設定）
+Exec=/usr/local/bin/claw-control --apply --wait 20
+NoDisplay=true
+X-KDE-autostart-phase=2

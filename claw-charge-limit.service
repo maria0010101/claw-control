@@ -1,0 +1,10 @@
+[Unit]
+Description=MSI Claw battery charge limit
+After=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/claw-charge-limit apply
+
+[Install]
+WantedBy=multi-user.target

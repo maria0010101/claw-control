@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Claw 控制中心 — MSI Claw 手把燈光、手把模式、M1/M2 背鍵、震動強度與充電上限設定。
+
+手把相關設定直接寫入核心 hid-msi 驅動提供的 sysfs 屬性
+（安裝時的 udev 規則讓 wheel 群組可寫，不需要密碼）。
+充電上限透過 pkexec 呼叫 /usr/local/bin/claw-charge-limit（需要管理員密碼）。
+
+用法：
+  claw-control                         開啟視窗
+  claw-control --apply [--wait 秒]     套用已儲存的手把設定（登入與睡眠喚醒後自動執行）
+                [--config 路徑]
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "claw-control")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+LEGACY_RGB_FILE = os.path.join(CONFIG_DIR, "rgb.json")
+CHARGE_TOOL = "/usr/local/bin/claw-charge-limit"
+CHARGE_CONF = "/etc/claw-charge-limit.conf"
+BATTERY = "/sys/class/power_supply/BAT1"
+MKEY_SLOTS = 5          # 驅動上限 CLAW_KEYS_MAX
+
+EFFECT_NAMES = {
+    "monocolor": "單色",
+    "breathe": "呼吸",
+    "chroma": "幻彩循環",
+    "rainbow": "彩虹",
+    "frostfire": "冰火",
+}
+COLOR_EFFECTS = {"monocolor", "breathe"}
+MODE_NAMES = {
+    "xinput": "XInput（遊戲手把，建議）",
+    "dinput": "DInput（舊式手把）",
+    "desktop": "桌面模式（滑鼠／鍵盤）",
+}
+MKEYS_NAMES = {
+    "macro": "巨集（依下方設定輸出按鍵）",
+    "combination": "組合鍵",
+    "disabled": "停用",
+}
+STATUS_NAMES = {
+    "Charging": "充電中",
+    "Discharging": "使用電池",
+    "Full": "已充滿",
+    "Not charging": "已達上限，暫停充電",
+}
+BUTTON_LABELS = {
+    "BTN_SOUTH": "手把 A", "BTN_EAST": "手把 B", "BTN_NORTH": "手把 Y", "BTN_WEST": "手把 X",
+    "BTN_TL": "手把 LB", "BTN_TR": "手把 RB", "BTN_TL2": "手把 LT", "BTN_TR2": "手把 RT",
+    "BTN_THUMBL": "左搖桿按下 L3", "BTN_THUMBR": "右搖桿按下 R3",
+    "BTN_MODE": "手把首頁鍵", "BTN_SELECT": "手把 View／Select", "BTN_START": "手把 Menu／Start",
+    "ABS_HAT0Y_UP": "方向鍵 上", "ABS_HAT0Y_DOWN": "方向鍵 下",
+    "ABS_HAT0X_LEFT": "方向鍵 左", "ABS_HAT0X_RIGHT": "方向鍵 右",
+    "ABS_Y_UP": "左搖桿 上", "ABS_Y_DOWN": "左搖桿 下", "ABS_X_LEFT": "左搖桿 左", "ABS_X_RIGHT": "左搖桿 右",
+    "ABS_RY_UP": "右搖桿 上", "ABS_RY_DOWN": "右搖桿 下", "ABS_RX_LEFT": "右搖桿 左", "ABS_RX_RIGHT": "右搖桿 右",
+    "MD_PLAY": "媒體 播放／暫停", "MD_STOP": "媒體 停止", "MD_NEXT": "媒體 下一首", "MD_PREV": "媒體 上一首",
+    "MD_VOL_UP": "音量 +", "MD_VOL_DOWN": "音量 −", "MD_VOL_MUTE": "靜音",
+    "BTN_LEFT": "滑鼠 左鍵", "BTN_MIDDLE": "滑鼠 中鍵", "BTN_RIGHT": "滑鼠 右鍵",
+    "BTN_SIDE": "滑鼠 側鍵（上一頁）", "BTN_EXTRA": "滑鼠 側鍵（下一頁）",
+    "REL_WHEEL_UP": "滑鼠 滾輪上", "REL_WHEEL_DOWN": "滑鼠 滾輪下",
+    "DISABLED": "停用",
+}
+
+
+def button_label(code):
+    if code in BUTTON_LABELS:
+        return f"{BUTTON_LABELS[code]} · {code}"
+    if code.startswith("KEY_KP"):
+        return f"數字鍵盤 {code[6:]} · {code}"
+    if code.startswith("KEY_"):
+        return f"鍵盤 {code[4:].capitalize()} · {code}"
+    return code
+
+
+# ---------- 裝置（sysfs） ----------
+
+class Claw:
+    """hid-msi 裝置。每次操作都重新尋找路徑，因為切換手把模式後裝置可能重新連線。"""
+
+    @staticmethod
+    def hid_path():
+        paths = sorted(glob.glob("/sys/bus/hid/drivers/hid-msi/*/gamepad_mode"))
+        return os.path.dirname(paths[0]) if paths else None
+
+    @staticmethod
+    def led_path():
+        paths = sorted(glob.glob("/sys/class/leds/msi_claw:rgb:*"))
+        return paths[0] if paths else None
+
+    @classmethod
+    def available(cls):
+        return cls.hid_path() is not None, cls.led_path() is not None
+
+    @classmethod
+    def _path(cls, kind, name):
+        base = cls.hid_path() if kind == "hid" else cls.led_path()
+        if not base:
+            raise FileNotFoundError(f"找不到手把{'控制' if kind == 'hid' else '燈光'}裝置")
+        return os.path.join(base, name)
+
+    @classmethod
+    def read(cls, kind, name):
+        with open(cls._path(kind, name)) as f:
+            return f.read().strip()
+
+    @classmethod
+    def write(cls, kind, name, value):
+        with open(cls._path(kind, name), "w") as f:
+            f.write(value)
+
+    @classmethod
+    def writable(cls, kind, name):
+        try:
+            return os.access(cls._path(kind, name), os.W_OK)
+        except FileNotFoundError:
+            return False
+
+    @classmethod
+    def int_range(cls, kind, name):
+        lo, hi = cls.read(kind, name).split("-")
+        return int(lo), int(hi)
+
+    # --- 讀取目前狀態 ---
+    @classmethod
+    def get_rgb(cls):
+        return {
+            "enabled": cls.read("led", "enabled") == "true",
+            "effect": cls.read("led", "effect"),
+            "color": [int(x) for x in cls.read("led", "multi_intensity").split()],
+            "brightness": int(cls.read("led", "brightness")),
+            "speed": int(cls.read("led", "speed")),
+        }
+
+    @classmethod
+    def get_mkey(cls, which):
+        v = cls.read("hid", f"button_{which}")
+        return [] if v.startswith("(") else v.split()
+
+    @classmethod
+    def get_gamepad(cls):
+        return {
+            "mode": cls.read("hid", "gamepad_mode"),
+            "mkeys_function": cls.read("hid", "mkeys_function"),
+            "m1": cls.get_mkey("m1"),
+            "m2": cls.get_mkey("m2"),
+            "rumble_left": int(cls.read("hid", "rumble_intensity_left")),
+            "rumble_right": int(cls.read("hid", "rumble_intensity_right")),
+        }
+
+    # --- 寫入：先驗證，只寫入與目前不同的值（驅動會把設定寫進手把的 ROM） ---
+    @classmethod
+    def set_rgb(cls, s):
+        cur = cls.get_rgb()
+        if s["enabled"] != cur["enabled"]:
+            cls.write("led", "enabled", "true" if s["enabled"] else "false")
+        if not s["enabled"]:
+            return
+        effects = cls.read("led", "effect_index").split()
+        if s["effect"] in effects and s["effect"] != cur["effect"]:
+            cls.write("led", "effect", s["effect"])
+        maxes = [int(x) for x in cls.read("led", "multi_max_intensity").split()]
+        color = [max(0, min(m, int(c))) for c, m in zip(s["color"], maxes)]
+        if color != cur["color"]:
+            cls.write("led", "multi_intensity", " ".join(map(str, color)))
+        b = max(0, min(int(cls.read("led", "max_brightness")), int(s["brightness"])))
+        if b != cur["brightness"]:
+            cls.write("led", "brightness", str(b))
+        lo, hi = cls.int_range("led", "speed_range")
+        sp = max(lo, min(hi, int(s["speed"])))
+        if sp != cur["speed"]:
+            cls.write("led", "speed", str(sp))
+
+    @classmethod
+    def set_mode(cls, mode):
+        """回傳是否真的切換了模式。"""
+        if mode in cls.read("hid", "gamepad_mode_index").split() and mode != cls.read("hid", "gamepad_mode"):
+            cls.write("hid", "gamepad_mode", mode)
+            return True
+        return False
+
+    @classmethod
+    def set_mkeys_function(cls, func):
+        if func in cls.read("hid", "mkeys_function_index").split() and func != cls.read("hid", "mkeys_function"):
+            cls.write("hid", "mkeys_function", func)
+
+    @classmethod
+    def set_mkey(cls, which, codes):
+        options = set(cls.read("hid", "button_mapping_options").split())
+        codes = [c for c in codes if c in options][:MKEY_SLOTS]
+        if codes != cls.get_mkey(which):
+            cls.write("hid", f"button_{which}", " ".join(codes) + "\n")
+
+    @classmethod
+    def set_rumble(cls, side, value):
+        lo, hi = cls.int_range("hid", "rumble_intensity_range")
+        v = max(lo, min(hi, int(value)))
+        if v != int(cls.read("hid", f"rumble_intensity_{side}")):
+            cls.write("hid", f"rumble_intensity_{side}", str(v))
+
+    @classmethod
+    def set_gamepad(cls, g):
+        if "mode" in g and cls.set_mode(g["mode"]):
+            time.sleep(1)
+            wait_for_device(10)
+        if "mkeys_function" in g:
+            cls.set_mkeys_function(g["mkeys_function"])
+        for k in ("m1", "m2"):
+            if isinstance(g.get(k), list):
+                cls.set_mkey(k, g[k])
+        for side in ("left", "right"):
+            if f"rumble_{side}" in g:
+                cls.set_rumble(side, g[f"rumble_{side}"])
+
+
+def wait_for_device(timeout):
+    """等裝置出現並完成初始化（剛開機、喚醒或切換模式後，讀取會暫時失敗）。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            Claw.read("hid", "gamepad_mode")
+            Claw.read("led", "effect")
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+
+
+# ---------- 設定檔 ----------
+
+def load_settings(path=SETTINGS_FILE):
+    try:
+        with open(path) as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        pass
+    if path == SETTINGS_FILE:       # 舊版只儲存燈光
+        try:
+            with open(LEGACY_RGB_FILE) as f:
+                return {"rgb": json.load(f)}
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def save_settings(s):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def apply_saved(path, wait):
+    s = load_settings(path)
+    if not s:
+        return 0
+    if not wait_for_device(wait):
+        print("找不到手把裝置，略過套用", file=sys.stderr)
+        return 1
+    rc = 0
+    for key, fn in (("gamepad", Claw.set_gamepad), ("rgb", Claw.set_rgb)):
+        if isinstance(s.get(key), dict):
+            try:
+                fn(s[key])
+            except (OSError, KeyError, TypeError, ValueError) as e:
+                print(f"套用 {key} 設定失敗：{e}", file=sys.stderr)
+                rc = 1
+    return rc
+
+
+# ---------- 電池 ----------
+
+def read_file(path, default="?"):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def charge_limit_conf():
+    for line in read_file(CHARGE_CONF, "").splitlines():
+        if line.startswith("LIMIT="):
+            try:
+                return int(line.split("=", 1)[1])
+            except ValueError:
+                pass
+    return None
+
+
+# ---------- 介面 ----------
+
+def run_gui(selftest=False):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    def scale_row(title, lo, hi, value):
+        row = Adw.ActionRow(title=title)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 1)
+        scale.set_hexpand(True)
+        scale.set_size_request(200, -1)
+        scale.set_draw_value(True)
+        scale.set_value(value)
+        row.add_suffix(scale)
+        return row, scale
+
+    def combo_row(title, values, names, current, search=False):
+        labels = [names(v) if callable(names) else names.get(v, v) for v in values]
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+        if search:
+            row.set_enable_search(True)
+            row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        if current in values:
+            row.set_selected(values.index(current))
+        return row
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Claw 控制中心")
+            self.set_default_size(500, 760)
+            self.loading = True
+            self.timers = {}
+            self.mode_retries = 0
+            self.settings = load_settings()
+
+            self.toasts = Adw.ToastOverlay()
+            view = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            stack = Adw.ViewStack()
+            header.set_title_widget(Adw.ViewSwitcher(stack=stack, policy=Adw.ViewSwitcherPolicy.WIDE))
+            view.add_top_bar(header)
+
+            light = Adw.PreferencesPage()
+            light.add(self.build_rgb())
+            stack.add_titled_with_icon(light, "light", "燈光", "weather-clear-symbolic")
+
+            pad = Adw.PreferencesPage()
+            for g in self.build_gamepad():
+                pad.add(g)
+            stack.add_titled_with_icon(pad, "gamepad", "手把", "input-gaming-symbolic")
+
+            bat = Adw.PreferencesPage()
+            bat.add(self.build_battery())
+            stack.add_titled_with_icon(bat, "battery", "電池", "battery-good-symbolic")
+
+            view.set_content(stack)
+            self.toasts.set_child(view)
+            self.set_content(self.toasts)
+
+            self.refresh_battery()
+            GLib.timeout_add_seconds(5, self.refresh_battery)
+            self.loading = False
+
+        def toast(self, text):
+            self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+
+        def show_error(self, title, body):
+            d = Adw.AlertDialog(heading=title, body=body)
+            d.add_response("ok", "確定")
+            d.present(self)
+
+        def debounce(self, key, ms, fn):
+            """拖動滑桿時避免連續寫入（每次寫入都會存進手把 ROM）。"""
+            if self.timers.get(key):
+                GLib.source_remove(self.timers[key])
+
+            def run():
+                self.timers[key] = 0
+                fn()
+                return False
+            self.timers[key] = GLib.timeout_add(ms, run)
+
+        def save(self, section, values):
+            self.settings.setdefault(section, {}).update(values)
+            try:
+                save_settings(self.settings)
+            except OSError as e:
+                self.toast(f"儲存設定失敗：{e.strerror}")
+
+        def try_write(self, fn, *args):
+            try:
+                fn(*args)
+                return True
+            except OSError as e:
+                self.toast(f"寫入失敗：{e.strerror or e}")
+                return False
+
+        # ===== 燈光 =====
+        def build_rgb(self):
+            g = Adw.PreferencesGroup(title="搖桿環燈光", description="調整後立即生效並自動儲存。")
+            self.rgb_ok = False
+            if not Claw.available()[1]:
+                g.set_description("找不到手把燈光裝置（hid-msi 驅動未載入？）")
+                return g
+            self.rgb_ok = True
+            if not Claw.writable("led", "effect"):
+                g.set_description("沒有寫入權限：請執行 install.sh 安裝 udev 規則後重新登入。")
+
+            s = {**Claw.get_rgb(), **self.settings.get("rgb", {})}
+            self.rgb_switch = Adw.SwitchRow(title="開啟燈光", active=s["enabled"])
+            g.add(self.rgb_switch)
+
+            self.effects = Claw.read("led", "effect_index").split()
+            self.effect_row = combo_row("效果", self.effects, EFFECT_NAMES, s["effect"])
+            g.add(self.effect_row)
+
+            self.max_int = [int(x) for x in Claw.read("led", "multi_max_intensity").split()]
+            self.color_row = Adw.ActionRow(title="顏色")
+            self.color_btn = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False), valign=Gtk.Align.CENTER)
+            rgba = Gdk.RGBA()
+            rgba.red, rgba.green, rgba.blue = (min(1, c / m) for c, m in zip(s["color"], self.max_int))
+            rgba.alpha = 1
+            self.color_btn.set_rgba(rgba)
+            self.color_row.add_suffix(self.color_btn)
+            g.add(self.color_row)
+
+            colors = ["#ff0000", "#ff6a00", "#ffd000", "#00ff40", "#00c8ff", "#0040ff", "#a000ff", "#ffffff"]
+            css = Gtk.CssProvider()
+            css.load_from_string("".join(
+                f"button.claw-preset-{i} {{ background: {c}; border-radius: 16px; min-width: 0; padding: 0; }}"
+                for i, c in enumerate(colors)))
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            presets = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER, margin_top=6, margin_bottom=6)
+            for i, hexc in enumerate(colors):
+                b = Gtk.Button(width_request=32, height_request=32, tooltip_text=hexc,
+                               css_classes=[f"claw-preset-{i}"])
+                b.connect("clicked", self.on_preset, hexc)
+                presets.append(b)
+            self.preset_row = Adw.PreferencesRow(activatable=False)
+            self.preset_row.set_child(presets)
+            g.add(self.preset_row)
+
+            self.bright_row, self.bright = scale_row("亮度", 0, int(Claw.read("led", "max_brightness")),
+                                                     s["brightness"])
+            g.add(self.bright_row)
+            lo, hi = Claw.int_range("led", "speed_range")
+            self.speed_row, self.speed = scale_row("速度", lo, hi, s["speed"])
+            g.add(self.speed_row)
+
+            for w, sig in [(self.rgb_switch, "notify::active"), (self.effect_row, "notify::selected"),
+                           (self.color_btn, "notify::rgba"), (self.bright, "value-changed"),
+                           (self.speed, "value-changed")]:
+                w.connect(sig, self.on_rgb_changed)
+            self.update_rgb_sensitivity()
+            return g
+
+        def on_preset(self, _b, hexc):
+            rgba = Gdk.RGBA()
+            rgba.parse(hexc)
+            self.color_btn.set_rgba(rgba)
+
+        def current_rgb(self):
+            c = self.color_btn.get_rgba()
+            return {
+                "enabled": self.rgb_switch.get_active(),
+                "effect": self.effects[self.effect_row.get_selected()],
+                "color": [round(v * m) for v, m in zip((c.red, c.green, c.blue), self.max_int)],
+                "brightness": int(self.bright.get_value()),
+                "speed": int(self.speed.get_value()),
+            }
+
+        def update_rgb_sensitivity(self):
+            on = self.rgb_switch.get_active()
+            effect = self.effects[self.effect_row.get_selected()]
+            self.effect_row.set_sensitive(on)
+            self.bright_row.set_sensitive(on)
+            self.color_row.set_sensitive(on and effect in COLOR_EFFECTS)
+            self.preset_row.set_sensitive(on and effect in COLOR_EFFECTS)
+            self.speed_row.set_sensitive(on and effect != "monocolor")
+
+        def on_rgb_changed(self, *_):
+            self.update_rgb_sensitivity()
+            if self.loading:
+                return
+
+            def push():
+                s = self.current_rgb()
+                if self.try_write(Claw.set_rgb, s):
+                    self.save("rgb", s)
+            self.debounce("rgb", 300, push)
+
+        # ===== 手把 =====
+        def build_gamepad(self):
+            if not Claw.available()[0]:
+                return [Adw.PreferencesGroup(title="手把",
+                                             description="找不到手把控制裝置（hid-msi 驅動未載入？）")]
+            note = None if Claw.writable("hid", "gamepad_mode") else \
+                "沒有寫入權限：請執行 install.sh 安裝 udev 規則後重新登入。"
+            cur = Claw.get_gamepad()
+
+            # --- 模式 ---
+            mode_g = Adw.PreferencesGroup(title="手把模式", description=note or "切換時手把會短暫重新連線。")
+            self.modes = Claw.read("hid", "gamepad_mode_index").split()
+            self.mode_row = combo_row("模式", self.modes, MODE_NAMES, cur["mode"])
+            self.mode_row.connect("notify::selected", self.on_mode_changed)
+            mode_g.add(self.mode_row)
+
+            # --- 背鍵 ---
+            mk_g = Adw.PreferencesGroup(
+                title="M1／M2 背鍵",
+                description="每個背鍵最多可指定 5 個按鍵同時送出（例如 Ctrl + C）。對應會寫入手把，按「套用」才生效。")
+            self.mkfuncs = Claw.read("hid", "mkeys_function_index").split()
+            self.mkfunc_row = combo_row("背鍵功能", self.mkfuncs, MKEYS_NAMES, cur["mkeys_function"])
+            self.mkfunc_row.connect("notify::selected", self.on_mkfunc_changed)
+            mk_g.add(self.mkfunc_row)
+
+            options = Claw.read("hid", "button_mapping_options").split()
+            self.key_options = [""] + [o for o in options if o != "DISABLED"]
+            self.mkey_rows = {}
+            for which in ("m1", "m2"):
+                exp = Adw.ExpanderRow(title=which.upper(), subtitle=self.mkey_summary(cur[which]))
+                slots = []
+                for i in range(MKEY_SLOTS):
+                    code = cur[which][i] if i < len(cur[which]) else ""
+                    r = combo_row(f"按鍵 {i + 1}", self.key_options,
+                                  lambda c: button_label(c) if c else "（無）", code, search=True)
+                    exp.add_row(r)
+                    slots.append(r)
+                btns = Gtk.Box(spacing=6, halign=Gtk.Align.END, margin_top=6, margin_bottom=6, margin_end=12)
+                clear = Gtk.Button(label="清除")
+                clear.connect("clicked", self.on_mkey_clear, which)
+                apply_btn = Gtk.Button(label="套用", css_classes=["suggested-action"])
+                apply_btn.connect("clicked", self.on_mkey_apply, which)
+                btns.append(clear)
+                btns.append(apply_btn)
+                btn_row = Adw.PreferencesRow(activatable=False)
+                btn_row.set_child(btns)
+                exp.add_row(btn_row)
+                mk_g.add(exp)
+                self.mkey_rows[which] = (exp, slots)
+            self.update_mkey_sensitivity()
+
+            # --- 震動 ---
+            rb_g = Adw.PreferencesGroup(title="震動強度", description="0 為關閉震動。調整後立即生效。")
+            lo, hi = Claw.int_range("hid", "rumble_intensity_range")
+            self.rumble_link = Adw.SwitchRow(title="左右同步", active=cur["rumble_left"] == cur["rumble_right"])
+            self.rumble = {}
+            for side, title in (("left", "左側馬達"), ("right", "右側馬達")):
+                row, sc = scale_row(title, lo, hi, cur[f"rumble_{side}"])
+                sc.connect("value-changed", self.on_rumble_changed, side)
+                rb_g.add(row)
+                self.rumble[side] = sc
+            rb_g.add(self.rumble_link)
+            return [mode_g, mk_g, rb_g]
+
+        def on_mode_changed(self, *_):
+            if self.loading:
+                return
+            mode = self.modes[self.mode_row.get_selected()]
+
+            def push():
+                if not self.try_write(Claw.set_mode, mode):
+                    return
+                self.save("gamepad", {"mode": mode})
+                self.toast(f"已切換為 {MODE_NAMES.get(mode, mode)}")
+                self.mode_retries = 0
+                GLib.timeout_add(2500, self.resync_mode)   # 裝置重新連線後讀回實際狀態
+            self.debounce("mode", 100, push)
+
+        def resync_mode(self):
+            try:
+                actual = Claw.read("hid", "gamepad_mode")
+            except OSError:
+                self.mode_retries += 1
+                return self.mode_retries < 8      # 每 2.5 秒重試，最多 20 秒
+            if actual in self.modes and self.modes.index(actual) != self.mode_row.get_selected():
+                self.loading = True
+                self.mode_row.set_selected(self.modes.index(actual))
+                self.loading = False
+                self.toast("手把回報的模式與設定不同，已更新顯示")
+            return False
+
+        def on_mkfunc_changed(self, *_):
+            self.update_mkey_sensitivity()
+            if self.loading:
+                return
+            func = self.mkfuncs[self.mkfunc_row.get_selected()]
+            if self.try_write(Claw.set_mkeys_function, func):
+                self.save("gamepad", {"mkeys_function": func})
+
+        def update_mkey_sensitivity(self):
+            on = self.mkfuncs[self.mkfunc_row.get_selected()] != "disabled"
+            for exp, _ in self.mkey_rows.values():
+                exp.set_sensitive(on)
+
+        @staticmethod
+        def mkey_summary(codes):
+            if not codes:
+                return "未設定"
+            return " + ".join(button_label(c).split(" · ")[0] for c in codes)
+
+        def mkey_codes(self, which):
+            return [c for c in (self.key_options[r.get_selected()] for r in self.mkey_rows[which][1]) if c]
+
+        def on_mkey_clear(self, _b, which):
+            for r in self.mkey_rows[which][1]:
+                r.set_selected(0)
+
+        def on_mkey_apply(self, _b, which):
+            codes = self.mkey_codes(which)
+            if not self.try_write(Claw.set_mkey, which, codes):
+                return
+            self.save("gamepad", {which: codes})
+            try:
+                actual = Claw.get_mkey(which)
+            except OSError:
+                actual = codes
+            summary = self.mkey_summary(actual)
+            self.mkey_rows[which][0].set_subtitle(summary)
+            self.toast(f"{which.upper()} 已設定為 {summary}")
+
+        def on_rumble_changed(self, scale, side):
+            if self.loading:
+                return
+            if self.rumble_link.get_active():
+                other = self.rumble["right" if side == "left" else "left"]
+                if other.get_value() != scale.get_value():
+                    self.loading = True
+                    other.set_value(scale.get_value())
+                    self.loading = False
+
+            def push():
+                vals = {s: int(sc.get_value()) for s, sc in self.rumble.items()}
+                if all(self.try_write(Claw.set_rumble, s, v) for s, v in vals.items()):
+                    self.save("gamepad", {f"rumble_{s}": v for s, v in vals.items()})
+            self.debounce("rumble", 400, push)
+
+        # ===== 電池 =====
+        def build_battery(self):
+            g = Adw.PreferencesGroup(title="充電上限", description="限制充電上限可減緩電池老化。")
+            self.bat_row = Adw.ActionRow(title="目前電量")
+            self.bat_level = Gtk.LevelBar(min_value=0, max_value=100, valign=Gtk.Align.CENTER, width_request=120)
+            self.bat_row.add_suffix(self.bat_level)
+            g.add(self.bat_row)
+
+            self.limit_switch = Adw.SwitchRow(title="啟用充電上限")
+            g.add(self.limit_switch)
+            self.limit_row = Adw.SpinRow.new_with_range(50, 100, 5)
+            self.limit_row.set_title("充電上限 (%)")
+            self.limit_row.set_subtitle("建議 80%")
+            g.add(self.limit_row)
+
+            limit = charge_limit_conf()
+            on = limit is not None and limit < 100
+            self.limit_switch.set_active(on)
+            self.limit_row.set_value(limit if on else 80)
+            self.limit_row.set_sensitive(on)
+            self.limit_switch.connect("notify::active",
+                                      lambda *_: self.limit_row.set_sensitive(self.limit_switch.get_active()))
+
+            apply_row = Adw.ActionRow(title="套用充電設定", subtitle="需要輸入管理員密碼")
+            btn = Gtk.Button(label="套用", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            btn.connect("clicked", self.on_apply_limit)
+            apply_row.add_suffix(btn)
+            g.add(apply_row)
+            if not os.access(CHARGE_TOOL, os.X_OK):
+                g.set_sensitive(False)
+                g.set_description(f"找不到 {CHARGE_TOOL}，請先執行 install.sh。")
+            return g
+
+        def refresh_battery(self):
+            cap = read_file(f"{BATTERY}/capacity")
+            status = read_file(f"{BATTERY}/status")
+            self.bat_row.set_subtitle(f"{cap}% · {STATUS_NAMES.get(status, status)}")
+            if cap.isdigit():
+                self.bat_level.set_value(int(cap))
+            return True
+
+        def on_apply_limit(self, _btn):
+            args = ["set", str(int(self.limit_row.get_value()))] if self.limit_switch.get_active() else ["off"]
+            try:
+                proc = Gio.Subprocess.new(["pkexec", CHARGE_TOOL, *args],
+                                          Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+            except GLib.Error as e:
+                self.toast(f"無法執行 pkexec：{e.message}")
+                return
+
+            def done(p, res):
+                _, out, _ = p.communicate_utf8_finish(res)
+                out = (out or "").strip()
+                rc = p.get_exit_status()
+                if rc == 0:
+                    self.toast(out.splitlines()[-1] if out else "已套用")
+                elif rc in (126, 127):
+                    self.toast("已取消或驗證失敗")
+                else:
+                    self.show_error("套用充電上限失敗", out or f"結束碼 {rc}")
+            proc.communicate_utf8_async(None, None, done)
+
+    if selftest:
+        app = Adw.Application(application_id="local.claw.control.selftest",
+                              flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+        def run_selftest(a):
+            w = Window(a)
+            print("selftest ok")
+            if w.rgb_ok:
+                print("  rgb:", w.current_rgb())
+            if hasattr(w, "mkey_rows"):
+                print("  mode:", w.modes[w.mode_row.get_selected()],
+                      "mkeys:", w.mkfuncs[w.mkfunc_row.get_selected()],
+                      "m1:", w.mkey_codes("m1"), "m2:", w.mkey_codes("m2"),
+                      "rumble:", {s: sc.get_value() for s, sc in w.rumble.items()})
+            a.quit()
+        app.connect("activate", run_selftest)
+    else:
+        app = Adw.Application(application_id="local.claw.control")
+        app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
+    return app.run([sys.argv[0]])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="MSI Claw 控制中心")
+    ap.add_argument("--apply", action="store_true", help="套用已儲存的手把設定後結束")
+    ap.add_argument("--config", default=SETTINGS_FILE, help="設定檔路徑（搭配 --apply）")
+    ap.add_argument("--wait", type=float, default=10, help="等待裝置出現的秒數（搭配 --apply）")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.apply:
+        return apply_saved(a.config, a.wait)
+    return run_gui(selftest=a.selftest)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

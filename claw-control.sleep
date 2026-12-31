@@ -1,0 +1,12 @@
+#!/bin/sh
+# 睡眠喚醒後，以各使用者身分重新套用 Claw 控制中心的手把設定（燈光、模式、背鍵、震動）。
+# 用 systemd-run 另開單元執行，不會拖慢喚醒流程。
+[ "$1" = post ] || exit 0
+for dir in /home/*/.config/claw-control; do
+    [ -d "$dir" ] || continue
+    user=$(stat -c %U "$dir")
+    systemd-run --no-block --quiet --collect --uid="$user" \
+        --unit="claw-control-resume-$user-$(date +%s)" \
+        /usr/local/bin/claw-control --apply --wait 20
+done
+exit 0

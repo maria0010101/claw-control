@@ -1,0 +1,5 @@
+# Claw 控制中心：讓 wheel 群組不需 root 即可調整 MSI Claw 手把（hid-msi 驅動）
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="msi_claw:rgb:*", \
+  RUN+="/usr/local/lib/claw-control/udev-perms /sys%p enabled effect multi_intensity brightness speed"
+ACTION=="bind", SUBSYSTEM=="hid", DRIVER=="hid-msi", \
+  RUN+="/usr/local/lib/claw-control/udev-perms /sys%p gamepad_mode mkeys_function button_m1 button_m2 rumble_intensity_left rumble_intensity_right"
