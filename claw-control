@@ -15,6 +15,7 @@ import argparse
 import glob
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -66,6 +67,20 @@ BUTTON_LABELS = {
     "REL_WHEEL_UP": "滑鼠 滾輪上", "REL_WHEEL_DOWN": "滑鼠 滾輪下",
     "DISABLED": "停用",
 }
+
+
+IP_MKEYS_NOTE = ("背鍵由 InputPlumber 管理：它在手把每次連線時會把 M1／M2 重設為 ] 與 [，"
+                 "並以此辨識背鍵。若要更改背鍵功能，請在 InputPlumber 或 Steam 的手把設定中調整。")
+IP_DESKTOP_NOTE = "InputPlumber 執行中，桌面模式會被它自動切回 XInput，因此不提供。"
+
+
+def inputplumber_active():
+    """InputPlumber 會用 udev 規則固定 M1/M2 對應並阻擋桌面模式。"""
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", "inputplumber.service"],
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def button_label(code):
@@ -205,31 +220,37 @@ class Claw:
 
     @classmethod
     def set_gamepad(cls, g):
-        if "mode" in g and cls.set_mode(g["mode"]):
+        managed = inputplumber_active()
+        mode = g.get("mode")
+        if mode and not (managed and mode == "desktop") and cls.set_mode(mode):
             time.sleep(1)
-            wait_for_device(10)
-        if "mkeys_function" in g:
-            cls.set_mkeys_function(g["mkeys_function"])
-        for k in ("m1", "m2"):
-            if isinstance(g.get(k), list):
-                cls.set_mkey(k, g[k])
+            wait_for_device(15, writable=True)
+        if not managed:
+            if "mkeys_function" in g:
+                cls.set_mkeys_function(g["mkeys_function"])
+            for k in ("m1", "m2"):
+                if isinstance(g.get(k), list):
+                    cls.set_mkey(k, g[k])
         for side in ("left", "right"):
             if f"rumble_{side}" in g:
                 cls.set_rumble(side, g[f"rumble_{side}"])
 
 
-def wait_for_device(timeout):
-    """等裝置出現並完成初始化（剛開機、喚醒或切換模式後，讀取會暫時失敗）。"""
+def wait_for_device(timeout, writable=False):
+    """等裝置出現並完成初始化（剛開機、喚醒或切換模式後，讀取會暫時失敗）。
+    writable=True 時也等 udev 開放寫入權限（裝置重新連線後約 1–2 秒）。"""
     deadline = time.monotonic() + timeout
     while True:
         try:
             Claw.read("hid", "gamepad_mode")
             Claw.read("led", "effect")
-            return True
+            if not writable or (Claw.writable("hid", "gamepad_mode") and Claw.writable("led", "effect")):
+                return True
         except OSError:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.5)
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 # ---------- 設定檔 ----------
@@ -332,6 +353,7 @@ def run_gui(selftest=False):
             self.loading = True
             self.timers = {}
             self.mode_retries = 0
+            self.ip = inputplumber_active()
             self.settings = load_settings()
 
             self.toasts = Adw.ToastOverlay()
@@ -501,8 +523,10 @@ def run_gui(selftest=False):
             cur = Claw.get_gamepad()
 
             # --- 模式 ---
-            mode_g = Adw.PreferencesGroup(title="手把模式", description=note or "切換時手把會短暫重新連線。")
-            self.modes = Claw.read("hid", "gamepad_mode_index").split()
+            desc = "切換時手把會短暫重新連線。" + (IP_DESKTOP_NOTE if self.ip else "")
+            mode_g = Adw.PreferencesGroup(title="手把模式", description=note or desc)
+            self.modes = [m for m in Claw.read("hid", "gamepad_mode_index").split()
+                          if not (self.ip and m == "desktop" and cur["mode"] != "desktop")]
             self.mode_row = combo_row("模式", self.modes, MODE_NAMES, cur["mode"])
             self.mode_row.connect("notify::selected", self.on_mode_changed)
             mode_g.add(self.mode_row)
@@ -510,10 +534,12 @@ def run_gui(selftest=False):
             # --- 背鍵 ---
             mk_g = Adw.PreferencesGroup(
                 title="M1／M2 背鍵",
-                description="每個背鍵最多可指定 5 個按鍵同時送出（例如 Ctrl + C）。對應會寫入手把，按「套用」才生效。")
+                description=IP_MKEYS_NOTE if self.ip else
+                "每個背鍵最多可指定 5 個按鍵同時送出（例如 Ctrl + C）。對應會寫入手把，按「套用」才生效。")
             self.mkfuncs = Claw.read("hid", "mkeys_function_index").split()
             self.mkfunc_row = combo_row("背鍵功能", self.mkfuncs, MKEYS_NAMES, cur["mkeys_function"])
             self.mkfunc_row.connect("notify::selected", self.on_mkfunc_changed)
+            self.mkfunc_row.set_sensitive(not self.ip)
             mk_g.add(self.mkfunc_row)
 
             options = Claw.read("hid", "button_mapping_options").split()
@@ -591,7 +617,7 @@ def run_gui(selftest=False):
                 self.save("gamepad", {"mkeys_function": func})
 
         def update_mkey_sensitivity(self):
-            on = self.mkfuncs[self.mkfunc_row.get_selected()] != "disabled"
+            on = not self.ip and self.mkfuncs[self.mkfunc_row.get_selected()] != "disabled"
             for exp, _ in self.mkey_rows.values():
                 exp.set_sensitive(on)
 
@@ -709,7 +735,8 @@ def run_gui(selftest=False):
             if w.rgb_ok:
                 print("  rgb:", w.current_rgb())
             if hasattr(w, "mkey_rows"):
-                print("  mode:", w.modes[w.mode_row.get_selected()],
+                print("  inputplumber:", w.ip, "modes:", w.modes,
+                      "mode:", w.modes[w.mode_row.get_selected()],
                       "mkeys:", w.mkfuncs[w.mkfunc_row.get_selected()],
                       "m1:", w.mkey_codes("m1"), "m2:", w.mkey_codes("m2"),
                       "rumble:", {s: sc.get_value() for s, sc in w.rumble.items()})

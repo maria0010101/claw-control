@@ -24,12 +24,8 @@ install -Dm755 claw-control.sleep /usr/lib/systemd/system-sleep/claw-control
 install -Dm755 udev-perms /usr/local/lib/claw-control/udev-perms
 install -Dm644 99-claw-control.rules /etc/udev/rules.d/99-claw-control.rules
 udevadm control --reload
-for led in /sys/class/leds/msi_claw:rgb:*; do
-    [[ -e $led ]] && /usr/local/lib/claw-control/udev-perms "$led" enabled effect multi_intensity brightness speed
-done
 for dev in /sys/bus/hid/drivers/hid-msi/*:*; do
-    [[ -e $dev ]] && /usr/local/lib/claw-control/udev-perms "$dev" gamepad_mode mkeys_function \
-        button_m1 button_m2 rumble_intensity_left rumble_intensity_right
+    if [[ -e $dev/gamepad_mode ]]; then /usr/local/lib/claw-control/udev-perms "$dev"; fi
 done
 
 echo "安裝完成。可從應用程式選單開啟「Claw 控制中心」，或執行 claw-control。"

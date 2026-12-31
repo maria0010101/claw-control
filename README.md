@@ -20,6 +20,18 @@ gamepad mode, M1/M2 back-button mapping, rumble intensity, and a battery charge 
 - 只會寫入與手把目前狀態不同的值，因為驅動每次寫入都會存進手把的 ROM。
 - 充電上限在開機與睡眠喚醒後由 systemd 自動重新套用。
 
+## 與 InputPlumber 並用
+
+CachyOS 等掌機系統預設執行的 [InputPlumber](https://github.com/ShadowBlip/InputPlumber)
+會用 udev 規則在手把每次連線時：
+
+- 把 M1／M2 固定為 `KEY_RIGHTBRACE`／`KEY_LEFTBRACE`、背鍵功能固定為巨集，並以此辨識背鍵；
+- 把桌面模式自動切回 XInput／DInput。
+
+因此偵測到 InputPlumber 執行中時，本程式會將背鍵設定改為唯讀（請改在 InputPlumber 或 Steam
+的手把設定中調整背鍵），並且不提供桌面模式；喚醒後自動套用也會略過這些項目，避免互相覆蓋。
+沒有使用 InputPlumber 的系統則可完整使用這些功能。
+
 ## 需求
 
 - 核心內建 `hid-msi` 驅動（Linux 7.3 以上，或 CachyOS 核心）。
@@ -66,7 +78,7 @@ gamepad mode, M1/M2 back-button mapping, rumble intensity, and a battery charge 
 | `claw-control.sleep` | `/usr/lib/systemd/system-sleep/claw-control` | 喚醒後重新套用手把設定 |
 | `claw-control-apply.desktop` | `/etc/xdg/autostart/` | 登入時套用手把設定 |
 | `local.claw.control.desktop` | `/usr/share/applications/` | 應用程式選單捷徑 |
-| `99-claw-control.rules`、`udev-perms` | `/etc/udev/rules.d/`、`/usr/local/lib/claw-control/` | 讓 wheel 群組可寫入手把設定 |
+| `99-claw-control.rules`、`udev-perms` | `/etc/udev/rules.d/`、`/usr/local/lib/claw-control/` | 讓 wheel 群組可寫入手把設定（驅動在連線後約 1 秒才建立屬性，所以在背景等待後再設定） |
 | `local.claw.control.policy` | `/usr/share/polkit-1/actions/` | 設定充電上限時的密碼驗證 |
 | `claw-charge-limit` | `/usr/local/bin/` | 充電上限工具 |
 | `claw-charge-limit.service`、`claw-charge-limit.sleep` | `/etc/systemd/system/`、`/usr/lib/systemd/system-sleep/` | 開機與喚醒後套用充電上限 |
